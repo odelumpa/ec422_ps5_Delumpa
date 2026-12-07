@@ -1,0 +1,278 @@
+---
+title: "ec422_ps5_Delumpa"
+author: "Owen Delumpa"
+format: html
+editor: visual
+---
+
+## 2.1
+a. 
+```{r}
+fm <- read_csv("data/fredmd_transformed.csv", show_col_types = FALSE)
+dim(fm)
+
+fm_u <- fm |>
+  mutate(y_next = lead(UNRATE)) |>
+  filter(!is.na(y_next))
+
+X <- fm_u |> select(-date, -y_next) |> as.matrix()
+y <- fm_u$y_next
+
+train <- fm_u$date < as.Date("1979-12-01")
+val   <- fm_u$date >= as.Date("1979-12-01") & fm_u$date < as.Date("1989-12-01")
+
+X_train <- X[train, ]
+y_train <- y[train]
+X_val   <- X[val, ]
+y_val   <- y[val]
+```
+b.
+```{r}
+mean(y_train)
+mean(y_val)
+```
+The mean change is about 0.0025 for the training sample and the validation sample is -0.005, so both are very close to zero. This shows that there wasn't much noise with the unemployment rate in either sample. It rose about 0.6 percentage points over the training sample fell about 0.6 in the validation sample, so it basically stayed the same.
+
+## 2.2
+```{r}
+grid <- 10^seq(2, -3, length.out = 60)
+
+fit_lasso <- glmnet(X_train, y_train, alpha = 1, lambda = grid)
+fit_ridge <- glmnet(X_train, y_train, alpha = 0, lambda = grid)
+
+validation <- bind_rows(
+  tibble(method = "Lasso", lambda = grid,
+         rmse = sqrt(colMeans((y_val - predict(fit_lasso, X_val))^2))),
+  tibble(method = "Ridge", lambda = grid,
+         rmse = sqrt(colMeans((y_val - predict(fit_ridge, X_val))^2))))
+
+ggplot(validation, aes(lambda, rmse, color = method)) +
+  geom_line() +
+  scale_x_log10() +
+  labs(title = "Validation RMSE, 1980-1989",
+       x = "lambda (log scale)", y = "RMSE", color = NULL) +
+  theme_minimal()
+
+lam_lasso <- grid[which.min(validation$rmse[validation$method == "Lasso"])]
+lam_ridge <- grid[which.min(validation$rmse[validation$method == "Ridge"])]
+c(lasso = lam_lasso, ridge = lam_ridge)
+```
+The validation sample chose λ = 0.0126 for the lasso and λ = 0.287 for ridge and they both got 0.18 for the minimum RMSE. When lambda gets big the penalty causes the coefficients to decrease to about 0, so the model forecasts the training sample average and disregards all the predictors, which underfits the model. When lambda is small, there is no penalty so the model gets close to OLS with 121 predictors and only 237 observations, so it overfits the noise in the training data. The most ideal lambda would be right in the middle at equilibrium where the model only uses some of the predictors without overfitting.
+
+## 2.3
+```{r}
+first <- fm_u$date < as.Date("1989-12-01")
+b <- coef(glmnet(X[first, ], y[first], alpha = 1, lambda = grid), s = lam_lasso)
+
+kept <- tibble(series = rownames(b), beta = b[, 1]) |>
+  filter(series != "(Intercept)", beta != 0) |>
+  arrange(desc(abs(beta)))
+
+kept
+nrow(kept)
+```
+The lasso kept 19/121 of the series. The top 5 are USTPU, NDMANEMP, IPMAT, HOUSTW, and CUSR0000SAS. The first four are negative which makes sense because a stronger economy should mean unemployment falls, while the positive sign on services inflation is less obvious. UNRATE is not included.
+
+## 2.4
+a.
+```{r}
+origins <- which(fm_u$date >= as.Date("1989-12-01"))
+own <- X[, "UNRATE"]
+
+e_ar <- e_ridge <- e_lasso <- n_kept <- numeric(length(origins))
+for (j in seq_along(origins)) {
+  T <- origins[j]
+  tr <- 1:(T - 1)
+  e_ar[j] <- y[T] - sum(coef(lm(y[tr] ~ own[tr])) * c(1, own[T]))
+  f_r <- glmnet(X[tr, ], y[tr], alpha = 0, lambda = grid)
+  f_l <- glmnet(X[tr, ], y[tr], alpha = 1, lambda = grid)
+  e_ridge[j] <- y[T] - predict(f_r, X[T, ], s = lam_ridge)
+  e_lasso[j] <- y[T] - predict(f_l, X[T, ], s = lam_lasso)
+  n_kept[j] <- sum(coef(f_l, s = lam_lasso)[-1] != 0)
+}
+
+unrate_results <- tibble(
+  Model = c("AR(1)", "Ridge", "Lasso"),
+  RMSE = sqrt(c(mean(e_ar^2), mean(e_ridge^2), mean(e_lasso^2))),
+  MAE = c(mean(abs(e_ar)), mean(abs(e_ridge)), mean(abs(e_lasso))))
+
+unrate_results |> knitr::kable(digits = 4)
+
+length(origins)
+```
+There are 360 forecasts, one representing each month from Jan 1990 through Dec 2019. The lasso has the best forecast with an RMSE of 0.1358 and an MAE of 0.1072, with the ridge behind it and the AR(1) behind that, The lasso reduced the RMSE by about 11% compared to the AR(1).
+
+b.
+```{r}
+forecast::dm.test(e_ar, e_lasso, h = 1, power = 2)
+```
+The DM stat is 3.8003 with a p-value of 0.0002, so we reject that the two models are equally as accurate. Since the DM stat is positive, the lasso is more accurate than the AR(1).
+
+c.
+```{r}
+tibble(date = fm_u$date[origins], n_kept = n_kept) |>
+  ggplot(aes(date, n_kept)) +
+  geom_line() +
+  labs(title = "Number of Series Kept by the Lasso",
+       x = NULL, y = "Series kept") +
+  theme_minimal()
+```
+The lasso keeps between 15 and 24 series, with a peak in the late 90s and then gradually falling to 15 by the late 2000s. This shows the lasso's choice of predictors isn't stable as each new month of data means it can pick a different set of series.
+
+## 2.5
+```{r}
+penalized_race <- function(target) {
+  d <- fm |> mutate(y_next = lead(.data[[target]])) |> filter(!is.na(y_next))
+  X <- d |> select(-date, -y_next) |> as.matrix()
+  y <- d$y_next
+  own <- X[, target]
+  train <- d$date < as.Date("1979-12-01")
+  val   <- d$date >= as.Date("1979-12-01") & d$date < as.Date("1989-12-01")
+  lam <- c(ridge = 0, lasso = 1) |>
+    map_dbl(function(a) {
+      f <- glmnet(X[train, ], y[train], alpha = a, lambda = grid)
+      grid[which.min(colMeans((y[val] - predict(f, X[val, ]))^2))]
+    })
+  origins <- which(d$date >= as.Date("1989-12-01"))
+  e_ar <- e_ridge <- e_lasso <- numeric(length(origins))
+  for (j in seq_along(origins)) {
+    T <- origins[j]
+    tr <- 1:(T - 1)
+    e_ar[j] <- y[T] - sum(coef(lm(y[tr] ~ own[tr])) * c(1, own[T]))
+    f_r <- glmnet(X[tr, ], y[tr], alpha = 0, lambda = grid)
+    f_l <- glmnet(X[tr, ], y[tr], alpha = 1, lambda = grid)
+    e_ridge[j] <- y[T] - predict(f_r, X[T, ], s = lam["ridge"])
+    e_lasso[j] <- y[T] - predict(f_l, X[T, ], s = lam["lasso"])
+  }
+  tibble(target,
+         RMSE_AR = sqrt(mean(e_ar^2)),
+         RMSE_ridge = sqrt(mean(e_ridge^2)),
+         RMSE_lasso = sqrt(mean(e_lasso^2)))
+}
+
+penalized_race("UNRATE")
+penalized_race("HOUST")
+```
+For housing starts, the lasso and AR(1) are roughly equally accurate, while the ridge does much worse. This problem is only sprace since this month's housing starts is definitely the best predictor for the next month. Ridge decreases every coefficient, while the lasso and AR(1) keep it large and that's why ridge does worse than it did for employment.
+
+## 3.1
+a.
+```{r}
+elec <- vic_elec |>
+  index_by(Date = as_date(Time)) |>
+  summarise(Peak = max(Demand) / 1e3,
+            Temp = max(Temperature),
+            Holiday = any(Holiday)) |>
+  mutate(Day = wday(Date, label = TRUE),
+         Lag1 = lag(Peak, 1),
+         Lag7 = lag(Peak, 7),
+         TempLag1 = lag(Temp, 1)) |>
+  filter(!is.na(Lag7)) |>
+  as_tibble()
+```
+
+b.
+```{r}
+elec |>
+  ggplot(aes(Temp, Peak)) +
+  geom_point(alpha = 0.4) +
+  labs(title = "Daily Peak Electricity Demand vs. Max Temperature, Victoria",
+       x = "Daily max temperature (°C)", y = "Peak demand (GW)") +
+  theme_minimal()
+```
+The relationship is non-linear as it convexes. Peak demand is lowest at around 20-25°C and increases as the temperature gets hotter or colder. This makes sense because when it is hot, people use air conditioning and when it is cold, people use heating.
+
+## 3.2
+```{r}
+features <- c("Day", "Holiday", "Temp", "Lag1", "Lag7")
+
+fit_xgb <- function(d, depth, eta, rounds) {
+  xgboost(x = d[features], y = d$Peak, nrounds = rounds, max_depth = depth,
+          learning_rate = eta, nthreads = 1, seed = 422)
+}
+
+tr <- filter(elec, year(Date) == 2012)
+va <- filter(elec, year(Date) == 2013)
+
+xgb_grid <- expand_grid(depth = c(2, 4, 6), eta = c(0.05, 0.3), rounds = c(100, 500))
+xgb_grid$val_rmse <- NA
+for (i in 1:nrow(xgb_grid)) {
+  m <- fit_xgb(tr, xgb_grid$depth[i], xgb_grid$eta[i], xgb_grid$rounds[i])
+  xgb_grid$val_rmse[i] <- sqrt(mean((va$Peak - predict(m, va[features]))^2))
+}
+xgb_grid <- arrange(xgb_grid, val_rmse)
+xgb_grid
+best <- xgb_grid[1, ]
+```
+The code uses 12 combinations of tuning parameters and the best one uses a tree depth of 2 and a learning rate of 0.3 in 100 rounds. The validation RMSE is 0.3125. Deeper trees do worse as the two best combos use depth 2 and the ones near the bottom use depth 6.
+
+## 3.3
+a.
+```{r}
+test_dates <- elec$Date[year(elec$Date) == 2014]
+refit_dates <- test_dates[seq(1, length(test_dates), by = 28)]
+
+elec_fc <- NULL
+for (k in seq_along(refit_dates)) {
+  start <- refit_dates[k]
+  end <- if (k < length(refit_dates)) refit_dates[k + 1] - 1 else max(elec$Date)
+  train <- filter(elec, Date < start)
+  test <- filter(elec, Date >= start, Date <= end)
+  m_lin  <- lm(Peak ~ Day + Holiday + Temp + Lag1 + Lag7, data = train)
+  m_quad <- lm(Peak ~ Day + Holiday + Temp + I(Temp^2) + Lag1 + Lag7, data = train)
+  m_rf   <- ranger(Peak ~ Day + Holiday + Temp + Lag1 + Lag7, data = train, seed = 422)
+  m_xgb  <- fit_xgb(train, best$depth, best$eta, best$rounds)
+  elec_fc <- bind_rows(elec_fc, tibble(
+    Date = test$Date, Actual = test$Peak,
+    srw = test$Lag7,
+    linear = predict(m_lin, test),
+    quadratic = predict(m_quad, test),
+    forest = predict(m_rf, test)$predictions,
+    boosting = predict(m_xgb, test[features])))
+}
+
+elec_accuracy <- function(fc) {
+  fc |>
+    pivot_longer(-c(Date, Actual), names_to = "Model", values_to = "Forecast") |>
+    group_by(Model) |>
+    summarise(RMSE = sqrt(mean((Actual - Forecast)^2)),
+              MAE = mean(abs(Actual - Forecast))) |>
+    arrange(RMSE)
+}
+
+elec_accuracy(elec_fc) |> knitr::kable(digits = 3)
+```
+From best to worst the models rank boosting, quadratic, random forest, linear, then seasonal random walk. This is similar to what we found in class as the models that have the non-linear relationship tend to beat the linear regression and seasonal random walk.
+
+b.
+```{r}
+max(elec$Peak[year(elec$Date) <= 2013])
+elec_fc |> filter(Actual > max(elec$Peak[year(elec$Date) <= 2013]))
+```
+Out of the 5 days in 2014 that beat the 2012-13 record, the forest and boosting under-forecast every time. While the quadratic regression forecast at or above the actual peak. Trees forecast with averages of past observatins, so they don't go above the highest peak in the traning data, however, the Temp^2 kept rising. For a frid operator, this means that trees would probably underestimate demand on the hottest days when blackouts tend to happen most.
+
+## 3.4
+```{r}
+features2 <- c(features, "TempLag1")
+
+elec_fc2 <- NULL
+for (k in seq_along(refit_dates)) {
+  start <- refit_dates[k]
+  end <- if (k < length(refit_dates)) refit_dates[k + 1] - 1 else max(elec$Date)
+  train <- filter(elec, Date < start)
+  test <- filter(elec, Date >= start, Date <= end)
+  m_quad2 <- lm(Peak ~ Day + Holiday + Temp + I(Temp^2) + TempLag1 + I(TempLag1^2) +
+                  Lag1 + Lag7, data = train)
+  m_xgb2 <- xgboost(x = train[features2], y = train$Peak, nrounds = best$rounds,
+                    max_depth = best$depth, learning_rate = best$eta,
+                    nthreads = 1, seed = 422)
+  elec_fc2 <- bind_rows(elec_fc2, tibble(
+    Date = test$Date, Actual = test$Peak,
+    quadratic_templag = predict(m_quad2, test),
+    boosting_templag = predict(m_xgb2, test[features2])))
+}
+
+elec_accuracy(elec_fc2) |> knitr::kable(digits = 3)
+```
+Adding yesterday's temperature lowers the quadratic regression RMSE by about 19% and boosting by about 6%. The quadratic regression is now the best model overall and this shows that building better features has more of a payoff than choosing the fancy model. 
+
